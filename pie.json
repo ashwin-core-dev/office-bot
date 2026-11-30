@@ -4,7 +4,7 @@
   "crons": [
     {
       "schedule": "* * * * *",
-      "command": "/usr/bin/php /app/hello.php >> /var/log/discord-webhook-cron.log 2>&1"
+      "command": "/usr/bin/php /app/hello.php"
     }
   ]
 }
