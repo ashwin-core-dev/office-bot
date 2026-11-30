@@ -3,7 +3,7 @@
   "subtype": "customphp",
   "crons": [
     {
-      "schedule": "*/5 * * * *",
+      "schedule": "* * * * *",
       "command": "/usr/bin/php /app/hello.php >> /var/log/discord-webhook-cron.log 2>&1"
     }
   ]
