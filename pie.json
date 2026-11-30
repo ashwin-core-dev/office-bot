@@ -1,0 +1,10 @@
+{
+  "type": "php",
+  "subtype": "customphp",
+  "crons": [
+    {
+      "schedule": "*/5 * * * *",
+      "command": "/usr/bin/php /app/hello.php >> /var/log/discord-webhook-cron.log 2>&1"
+    }
+  ]
+}
