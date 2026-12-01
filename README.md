@@ -13,8 +13,8 @@ Posts new Stack Overflow questions tagged `websocket`, `realtime`, `pusher`, or 
 
 - Run `php hello.php --dry-run` to fetch and list matching questions without sending a Discord message or changing the sent-question state.
 - Run `php hello.php --hello --dry-run` to verify the greeting schedule mode without sending a message.
-- Run `php hello.php` to post new questions. On the first run, it posts the 10 newest matching questions. Later runs post questions not recorded in `seen_questions.json`.
+- Run `php hello.php` to post new questions. On the first run, it posts the 10 newest matching questions and records a checkpoint so older results are not sent as a backlog on the next run. Later runs post only questions newer than that checkpoint.
 - Run `php hello.php --hello` to send a `Hello!` message immediately.
 - Keep `DISCORD_WEBHOOK_URL` in the ignored `.env` file locally or in PieApp's Environment settings when running without `--dry-run`.
 
-The `seen_questions.json` state file is ignored by Git. Cron output is redirected to `/var/log/discord-webhook-cron.log`.
+The `seen_questions.json` state file is ignored by Git and stores sent IDs plus the latest-question checkpoint. Older ID-list state is migrated on the next real run. Cron output is redirected to `/var/log/discord-webhook-cron.log`.

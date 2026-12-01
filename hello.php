@@ -102,10 +102,39 @@ function postToDiscord(string $webhookUrl, array $payload): void
     }
 }
 
-function saveSeenIds(string $path, array $seenIds): void
+function compareQuestionOrder(array $first, array $second): int
+{
+    $dateComparison = $first['creation_date'] <=> $second['creation_date'];
+
+    return $dateComparison !== 0
+        ? $dateComparison
+        : ($first['question_id'] <=> $second['question_id']);
+}
+
+function questionWatermark(array $question): array
+{
+    return [
+        'creation_date' => $question['creation_date'],
+        'question_id' => $question['question_id'],
+    ];
+}
+
+function isQuestionAfterWatermark(array $question, array $watermark): bool
+{
+    if (isset($watermark['creation_date'])) {
+        return compareQuestionOrder($question, $watermark) > 0;
+    }
+
+    return $question['question_id'] > $watermark['question_id'];
+}
+
+function saveQuestionState(string $path, array $seenIds, array $watermark): void
 {
     try {
-        $contents = json_encode(array_values($seenIds), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
+        $contents = json_encode([
+            'seen_ids' => array_values(array_unique($seenIds)),
+            'watermark' => $watermark,
+        ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
     } catch (JsonException $exception) {
         fail('Unable to encode the sent-question state: ' . $exception->getMessage());
     }
@@ -134,7 +163,9 @@ if (in_array('--hello', $argv, true)) {
 $tags = ['websocket', 'realtime', 'pusher', 'ably'];
 $seenFile = __DIR__ . '/seen_questions.json';
 $isFirstRun = !is_file($seenFile);
+$isLegacyState = false;
 $seenIds = [];
+$watermark = null;
 
 if (!$isFirstRun) {
     $savedState = file_get_contents($seenFile);
@@ -149,14 +180,42 @@ if (!$isFirstRun) {
     }
 
     if (!is_array($decodedState)) {
-        fail('Sent-question state must contain a JSON array of question IDs.');
+        fail('Sent-question state must be a JSON array or a versioned state object.');
     }
 
-    foreach ($decodedState as $questionId) {
-        if (!is_int($questionId)) {
-            fail('Sent-question state contains an invalid question ID.');
+    if (array_is_list($decodedState)) {
+        $isLegacyState = true;
+        foreach ($decodedState as $questionId) {
+            if (!is_int($questionId)) {
+                fail('Sent-question state contains an invalid question ID.');
+            }
+            $seenIds[] = $questionId;
         }
-        $seenIds[] = $questionId;
+
+        if ($seenIds === []) {
+            $isFirstRun = true;
+            $isLegacyState = false;
+        }
+    } else {
+        if (!isset($decodedState['seen_ids'], $decodedState['watermark'])
+            || !is_array($decodedState['seen_ids'])
+            || !is_array($decodedState['watermark'])
+            || !isset($decodedState['watermark']['question_id'])
+            || !is_int($decodedState['watermark']['question_id'])
+            || (isset($decodedState['watermark']['creation_date'])
+                && !is_int($decodedState['watermark']['creation_date']))
+        ) {
+            fail('Sent-question state has an invalid format.');
+        }
+
+        foreach ($decodedState['seen_ids'] as $questionId) {
+            if (!is_int($questionId)) {
+                fail('Sent-question state contains an invalid question ID.');
+            }
+            $seenIds[] = $questionId;
+        }
+
+        $watermark = $decodedState['watermark'];
     }
 }
 
@@ -229,30 +288,60 @@ if ($questionsById === []) {
 
 $questions = array_values($questionsById);
 usort($questions, static function (array $first, array $second): int {
-    return $second['creation_date'] <=> $first['creation_date'];
+    return compareQuestionOrder($second, $first);
 });
-$questions = $isFirstRun ? array_slice($questions, 0, 10) : $questions;
-$questions = array_reverse($questions);
-$seenLookup = array_fill_keys($seenIds, true);
+$baselineSeenIds = $seenIds;
 $newQuestions = [];
 
-foreach ($questions as $question) {
-    if (
-        !isset($question['question_id'], $question['title'], $question['link'], $question['tags'], $question['creation_date'])
-        || !is_int($question['question_id'])
-        || !is_array($question['tags'])
-        || !is_int($question['creation_date'])
-    ) {
-        fail('Stack Exchange API returned a question with an unexpected format.');
+if ($isFirstRun) {
+    $watermark = questionWatermark($questions[0]);
+    $baselineSeenIds = array_column($questions, 'question_id');
+    $newQuestions = array_reverse(array_slice($questions, 0, 10));
+} else {
+    if ($isLegacyState) {
+        $legacySeenLookup = array_fill_keys($seenIds, true);
+        $latestLegacyQuestion = null;
+
+        foreach ($questions as $question) {
+            if (
+                isset($legacySeenLookup[$question['question_id']])
+                && ($latestLegacyQuestion === null
+                    || compareQuestionOrder($question, $latestLegacyQuestion) > 0)
+            ) {
+                $latestLegacyQuestion = $question;
+            }
+        }
+
+        if ($latestLegacyQuestion !== null) {
+            $watermark = questionWatermark($latestLegacyQuestion);
+        } else {
+            $watermark = ['question_id' => max($seenIds)];
+        }
+
+        foreach ($questions as $question) {
+            if (!isQuestionAfterWatermark($question, $watermark)) {
+                $baselineSeenIds[] = $question['question_id'];
+            }
+        }
+        $baselineSeenIds = array_slice(array_values(array_unique($baselineSeenIds)), -500);
     }
 
-    if (!isset($seenLookup[$question['question_id']])) {
-        $newQuestions[] = $question;
-        $seenLookup[$question['question_id']] = true;
+    $seenLookup = array_fill_keys($baselineSeenIds, true);
+    foreach (array_reverse($questions) as $question) {
+        if (
+            isQuestionAfterWatermark($question, $watermark)
+            && !isset($seenLookup[$question['question_id']])
+        ) {
+            $newQuestions[] = $question;
+            $seenLookup[$question['question_id']] = true;
+        }
     }
 }
 
 if ($newQuestions === []) {
+    if ($isLegacyState && !$dryRun) {
+        saveQuestionState($seenFile, $baselineSeenIds, $watermark);
+    }
     fwrite(STDOUT, "No new questions since last check." . PHP_EOL);
     exit(0);
 }
@@ -297,8 +386,10 @@ foreach ($batches as $batchIndex => $batch) {
         'embeds' => $embeds,
     ]);
 
-    $seenIds = array_slice(array_values(array_unique(array_merge($seenIds, $batchIds))), -500);
-    saveSeenIds($seenFile, $seenIds);
+    $seenIds = array_slice(array_values(array_unique(array_merge($baselineSeenIds, $batchIds))), -500);
+    $watermark = questionWatermark($batch[count($batch) - 1]);
+    saveQuestionState($seenFile, $seenIds, $watermark);
+    $baselineSeenIds = $seenIds;
 
     $batchNumber = $batchIndex + 1;
     fwrite(STDOUT, 'Posted batch ' . $batchNumber . '/' . count($batches) . ' (' . count($batch) . " questions)." . PHP_EOL);
