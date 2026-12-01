@@ -361,7 +361,7 @@ if ($dryRun) {
         $title = html_entity_decode($question['title'], ENT_QUOTES | ENT_HTML5, 'UTF-8');
         fwrite(STDOUT, '- ' . $title . PHP_EOL);
         fwrite(STDOUT, '  ' . $question['link'] . PHP_EOL);
-        fwrite(STDOUT, '  Topics: ' . implode(', ', $question['tags']) . PHP_EOL);
+        fwrite(STDOUT, '  Topics: ' . implode(', ', array_intersect($tags, $question['tags'])) . PHP_EOL);
         fwrite(STDOUT, '  Description: ' . getQuestionExcerpt($question['body']) . PHP_EOL);
     }
     exit(0);
@@ -376,7 +376,8 @@ foreach ($batches as $batchIndex => $batch) {
     $batchTopics = [];
 
     foreach ($batch as $question) {
-        foreach ($question['tags'] as $tag) {
+        $matchingTopics = array_intersect($tags, $question['tags']);
+        foreach ($matchingTopics as $tag) {
             $batchTopics[$tag] = true;
         }
 
@@ -388,7 +389,7 @@ foreach ($batches as $batchIndex => $batch) {
             'fields' => [
                 [
                     'name' => 'Topics',
-                    'value' => implode(', ', $question['tags']),
+                    'value' => implode(', ', $matchingTopics),
                     'inline' => true,
                 ],
                 [
@@ -403,7 +404,7 @@ foreach ($batches as $batchIndex => $batch) {
     }
 
     postToDiscord($webhookUrl, [
-        'content' => 'Found ' . count($batch) . ' new posts related to ' . implode(', ', array_keys($batchTopics)) . ':',
+        'content' => 'Found ' . count($batch) . ' new posts related to ' . implode(', ', array_intersect($tags, array_keys($batchTopics))) . ':',
         'embeds' => $embeds,
     ]);
 
