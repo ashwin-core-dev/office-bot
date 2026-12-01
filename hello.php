@@ -1,5 +1,11 @@
 <?php
 
+function fail(string $message): never
+{
+    fwrite(STDERR, $message . PHP_EOL);
+    exit(1);
+}
+
 function getEnvironmentValue(string $name): ?string
 {
     $value = getenv($name);
@@ -20,8 +26,7 @@ function getEnvironmentValue(string $name): ?string
 
     $lines = file($envFile, FILE_IGNORE_NEW_LINES);
     if ($lines === false) {
-        fwrite(STDERR, "Unable to read the .env file.\n");
-        exit(1);
+        fail('Unable to read the .env file.');
     }
 
     foreach ($lines as $line) {
@@ -42,11 +47,199 @@ function getEnvironmentValue(string $name): ?string
     return null;
 }
 
-$webhookUrl = getEnvironmentValue('DISCORD_WEBHOOK_URL');
+function postToDiscord(string $webhookUrl, array $payload): void
+{
+    try {
+        $jsonPayload = json_encode($payload, JSON_THROW_ON_ERROR);
+    } catch (JsonException $exception) {
+        fail('Unable to encode the Discord message: ' . $exception->getMessage());
+    }
 
+    $curl = curl_init($webhookUrl);
+    if ($curl === false) {
+        fail('Unable to initialize the Discord request.');
+    }
+
+    curl_setopt_array($curl, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => $jsonPayload,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 20,
+    ]);
+
+    $response = curl_exec($curl);
+    $curlError = curl_error($curl);
+    $statusCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+
+    if ($response === false) {
+        fail('Failed to send the Discord request: ' . $curlError);
+    }
+
+    if ($statusCode < 200 || $statusCode >= 300) {
+        fail("Discord returned HTTP status {$statusCode}: {$response}");
+    }
+}
+
+function saveSeenIds(string $path, array $seenIds): void
+{
+    try {
+        $contents = json_encode(array_values($seenIds), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
+    } catch (JsonException $exception) {
+        fail('Unable to encode the sent-question state: ' . $exception->getMessage());
+    }
+
+    if (file_put_contents($path, $contents, LOCK_EX) === false) {
+        fail("Unable to save sent-question state to {$path}.");
+    }
+}
+
+if (!function_exists('curl_init')) {
+    fail("PHP's cURL extension is required.");
+}
+
+$dryRun = in_array('--dry-run', $argv, true);
+$tags = ['websocket', 'realtime', 'pusher', 'ably'];
+$seenFile = __DIR__ . '/seen_questions.json';
+$isFirstRun = !is_file($seenFile);
+$seenIds = [];
+
+if (!$isFirstRun) {
+    $savedState = file_get_contents($seenFile);
+    if ($savedState === false) {
+        fail("Unable to read sent-question state from {$seenFile}.");
+    }
+
+    try {
+        $decodedState = json_decode($savedState, true, 512, JSON_THROW_ON_ERROR);
+    } catch (JsonException $exception) {
+        fail('Sent-question state is not valid JSON: ' . $exception->getMessage());
+    }
+
+    if (!is_array($decodedState)) {
+        fail('Sent-question state must contain a JSON array of question IDs.');
+    }
+
+    foreach ($decodedState as $questionId) {
+        if (!is_int($questionId)) {
+            fail('Sent-question state contains an invalid question ID.');
+        }
+        $seenIds[] = $questionId;
+    }
+}
+
+$questionsById = [];
+foreach ($tags as $tag) {
+    $apiUrl = 'https://api.stackexchange.com/2.3/questions?' . http_build_query([
+        'order' => 'desc',
+        'sort' => 'creation',
+        'tagged' => $tag,
+        'site' => 'stackoverflow',
+        'pagesize' => 100,
+    ], '', '&', PHP_QUERY_RFC3986);
+
+    $curl = curl_init($apiUrl);
+    if ($curl === false) {
+        fail('Unable to initialize the Stack Exchange API request.');
+    }
+
+    curl_setopt_array($curl, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_ENCODING => '',
+        CURLOPT_USERAGENT => 'DiscordSOTrackerBot/1.0',
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 30,
+    ]);
+
+    $apiResponse = curl_exec($curl);
+    $curlError = curl_error($curl);
+    $apiStatusCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+
+    if ($apiResponse === false) {
+        fail("Stack Exchange API request for {$tag} failed: {$curlError}");
+    }
+
+    if ($apiStatusCode < 200 || $apiStatusCode >= 300) {
+        fail("Stack Exchange API returned HTTP status {$apiStatusCode} for {$tag}: {$apiResponse}");
+    }
+
+    try {
+        $apiData = json_decode($apiResponse, true, 512, JSON_THROW_ON_ERROR);
+    } catch (JsonException $exception) {
+        fail("Stack Exchange API returned invalid JSON for {$tag}: " . $exception->getMessage());
+    }
+
+    if (!isset($apiData['items']) || !is_array($apiData['items'])) {
+        $apiError = $apiData['error_message'] ?? 'The API response did not contain an items list.';
+        fail("Unexpected Stack Exchange API response for {$tag}: {$apiError}");
+    }
+
+    foreach ($apiData['items'] as $question) {
+        if (
+            !isset($question['question_id'], $question['title'], $question['link'], $question['tags'], $question['creation_date'])
+            || !is_int($question['question_id'])
+            || !is_string($question['title'])
+            || !is_string($question['link'])
+            || !is_array($question['tags'])
+            || !is_int($question['creation_date'])
+        ) {
+            fail("Stack Exchange API returned a question with an unexpected format for {$tag}.");
+        }
+
+        $questionsById[$question['question_id']] = $question;
+    }
+}
+
+if ($questionsById === []) {
+    fwrite(STDOUT, "No Stack Overflow questions matched the selected tags." . PHP_EOL);
+    exit(0);
+}
+
+$questions = array_values($questionsById);
+usort($questions, static function (array $first, array $second): int {
+    return $second['creation_date'] <=> $first['creation_date'];
+});
+$questions = $isFirstRun ? array_slice($questions, 0, 10) : $questions;
+$questions = array_reverse($questions);
+$seenLookup = array_fill_keys($seenIds, true);
+$newQuestions = [];
+
+foreach ($questions as $question) {
+    if (
+        !isset($question['question_id'], $question['title'], $question['link'], $question['tags'], $question['creation_date'])
+        || !is_int($question['question_id'])
+        || !is_array($question['tags'])
+        || !is_int($question['creation_date'])
+    ) {
+        fail('Stack Exchange API returned a question with an unexpected format.');
+    }
+
+    if (!isset($seenLookup[$question['question_id']])) {
+        $newQuestions[] = $question;
+        $seenLookup[$question['question_id']] = true;
+    }
+}
+
+if ($newQuestions === []) {
+    fwrite(STDOUT, "No new questions since last check." . PHP_EOL);
+    exit(0);
+}
+
+if ($dryRun) {
+    fwrite(STDOUT, 'Dry run: found ' . count($newQuestions) . " question(s); nothing was sent or saved." . PHP_EOL);
+    foreach ($newQuestions as $question) {
+        $title = html_entity_decode($question['title'], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        fwrite(STDOUT, '- ' . $title . PHP_EOL);
+        fwrite(STDOUT, '  ' . $question['link'] . PHP_EOL);
+        fwrite(STDOUT, '  Tags: ' . implode(', ', $question['tags']) . PHP_EOL);
+    }
+    exit(0);
+}
+
+$webhookUrl = getEnvironmentValue('DISCORD_WEBHOOK_URL');
 if ($webhookUrl === null || $webhookUrl === '') {
-    fwrite(STDERR, "Set DISCORD_WEBHOOK_URL in the process environment or /app/.env first.\n");
-    exit(1);
+    fail('Set DISCORD_WEBHOOK_URL in the process environment or /app/.env first.');
 }
 
 $urlParts = parse_url($webhookUrl);
@@ -56,40 +249,39 @@ if (
     || ($urlParts['host'] ?? '') !== 'discord.com'
     || !preg_match('~^/api/webhooks/\d+/[^/]+$~', $urlParts['path'] ?? '')
 ) {
-    fwrite(STDERR, "DISCORD_WEBHOOK_URL must be a valid Discord webhook URL.\n");
-    exit(1);
+    fail('DISCORD_WEBHOOK_URL must be a valid Discord webhook URL.');
 }
 
-if (!function_exists('curl_init')) {
-    fwrite(STDERR, "PHP's cURL extension is required.\n");
-    exit(1);
+$batches = array_chunk($newQuestions, 10);
+foreach ($batches as $batchIndex => $batch) {
+    $embeds = [];
+    $batchIds = [];
+
+    foreach ($batch as $question) {
+        $embeds[] = [
+            'title' => html_entity_decode($question['title'], ENT_QUOTES | ENT_HTML5, 'UTF-8'),
+            'url' => $question['link'],
+            'color' => 16027660,
+            'fields' => [
+                [
+                    'name' => 'Tags',
+                    'value' => implode(', ', $question['tags']),
+                    'inline' => true,
+                ],
+            ],
+            'timestamp' => gmdate('c', $question['creation_date']),
+        ];
+        $batchIds[] = $question['question_id'];
+    }
+
+    postToDiscord($webhookUrl, [
+        'content' => '**New Stack Overflow questions:**',
+        'embeds' => $embeds,
+    ]);
+
+    $seenIds = array_slice(array_values(array_unique(array_merge($seenIds, $batchIds))), -500);
+    saveSeenIds($seenFile, $seenIds);
+
+    $batchNumber = $batchIndex + 1;
+    fwrite(STDOUT, 'Posted batch ' . $batchNumber . '/' . count($batches) . ' (' . count($batch) . " questions)." . PHP_EOL);
 }
-
-$payload = json_encode(['content' => 'Hello!']);
-$curl = curl_init($webhookUrl);
-
-curl_setopt_array($curl, [
-    CURLOPT_POST => true,
-    CURLOPT_POSTFIELDS => $payload,
-    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_CONNECTTIMEOUT => 10,
-    CURLOPT_TIMEOUT => 20,
-]);
-
-$response = curl_exec($curl);
-$curlError = $response === false;
-$curlErrorNumber = curl_errno($curl);
-$statusCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
-
-if ($curlError) {
-    fwrite(STDERR, "Failed to send the Discord webhook request (cURL error {$curlErrorNumber}).\n");
-    exit(1);
-}
-
-if ($statusCode < 200 || $statusCode >= 300) {
-    fwrite(STDERR, "Discord returned HTTP status {$statusCode}.\n");
-    exit(1);
-}
-
-fwrite(STDOUT, "Hello message sent successfully.\n");

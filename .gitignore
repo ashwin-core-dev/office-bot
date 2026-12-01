@@ -1,1 +1,3 @@
 .env
+seen_questions.json
+seen_questions.json.tmp
