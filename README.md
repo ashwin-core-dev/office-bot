@@ -1,13 +1,13 @@
 # Stack Overflow Discord Tracker
 
-Uses the public Stack Exchange API to find new Stack Overflow questions tagged `websocket`, `realtime`, `pusher`, or `ably` and posts them to Discord every 30 minutes. This avoids Firecrawl usage; Stack Exchange API quotas still apply. A separate cron sends a `Hello!` message every 30 minutes.
+Uses the public Stack Exchange API to find new Stack Overflow questions tagged `websocket`, `realtime`, `pusher`, or `ably` and posts them to Discord every 30 minutes. This avoids Firecrawl usage; Stack Exchange API quotas still apply. A separate cron sends a `Hello!` message hourly.
 
 ## PieApp deployment
 
 1. Deploy this repository as a custom PHP app.
 2. Set the PHP version to 8.5 and the public directory to `public`.
 3. Add `DISCORD_WEBHOOK_URL` in the PieApp Environment settings. PieApp stores these settings in `/app/.env`; the cron script reads that file if the variable is not available in the process environment. Use a newly generated Discord webhook URL; never commit it to this repository.
-4. Deploy. The question tracker runs `/app/hello.php` every 30 minutes. The greeting runs `/app/hello.php --hello` every 30 minutes.
+4. Deploy. The question tracker runs `/app/hello.php` every 30 minutes. The greeting runs `/app/hello.php --hello` hourly, at minute 0.
 
 ## Local testing
 
