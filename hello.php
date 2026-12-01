@@ -102,38 +102,11 @@ function postToDiscord(string $webhookUrl, array $payload): void
     }
 }
 
-function compareQuestionOrder(array $first, array $second): int
-{
-    $dateComparison = $first['creation_date'] <=> $second['creation_date'];
-
-    return $dateComparison !== 0
-        ? $dateComparison
-        : ($first['question_id'] <=> $second['question_id']);
-}
-
-function questionWatermark(array $question): array
-{
-    return [
-        'creation_date' => $question['creation_date'],
-        'question_id' => $question['question_id'],
-    ];
-}
-
-function isQuestionAfterWatermark(array $question, array $watermark): bool
-{
-    if (isset($watermark['creation_date'])) {
-        return compareQuestionOrder($question, $watermark) > 0;
-    }
-
-    return $question['question_id'] > $watermark['question_id'];
-}
-
-function saveQuestionState(string $path, array $seenIds, array $watermark): void
+function saveQuestionState(string $path, array $seenIds): void
 {
     try {
         $contents = json_encode([
             'seen_ids' => array_values(array_unique($seenIds)),
-            'watermark' => $watermark,
         ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
     } catch (JsonException $exception) {
         fail('Unable to encode the sent-question state: ' . $exception->getMessage());
@@ -163,9 +136,7 @@ if (in_array('--hello', $argv, true)) {
 $tags = ['websocket', 'realtime', 'pusher', 'ably'];
 $seenFile = __DIR__ . '/seen_questions.json';
 $isFirstRun = !is_file($seenFile);
-$isLegacyState = false;
 $seenIds = [];
-$watermark = null;
 
 if (!$isFirstRun) {
     $savedState = file_get_contents($seenFile);
@@ -180,158 +151,214 @@ if (!$isFirstRun) {
     }
 
     if (!is_array($decodedState)) {
-        fail('Sent-question state must be a JSON array or a versioned state object.');
+        fail('Sent-question state must be a JSON array or an object containing seen_ids.');
     }
 
-    if (array_is_list($decodedState)) {
-        $isLegacyState = true;
-        foreach ($decodedState as $questionId) {
-            if (!is_int($questionId)) {
-                fail('Sent-question state contains an invalid question ID.');
-            }
-            $seenIds[] = $questionId;
-        }
-
-        if ($seenIds === []) {
-            $isFirstRun = true;
-            $isLegacyState = false;
-        }
-    } else {
-        if (!isset($decodedState['seen_ids'], $decodedState['watermark'])
-            || !is_array($decodedState['seen_ids'])
-            || !is_array($decodedState['watermark'])
-            || !isset($decodedState['watermark']['question_id'])
-            || !is_int($decodedState['watermark']['question_id'])
-            || (isset($decodedState['watermark']['creation_date'])
-                && !is_int($decodedState['watermark']['creation_date']))
-        ) {
-            fail('Sent-question state has an invalid format.');
-        }
-
-        foreach ($decodedState['seen_ids'] as $questionId) {
-            if (!is_int($questionId)) {
-                fail('Sent-question state contains an invalid question ID.');
-            }
-            $seenIds[] = $questionId;
-        }
-
-        $watermark = $decodedState['watermark'];
+    $savedIds = array_is_list($decodedState)
+        ? $decodedState
+        : ($decodedState['seen_ids'] ?? null);
+    if (!is_array($savedIds)) {
+        fail('Sent-question state does not contain a valid seen_ids list.');
     }
+
+    foreach ($savedIds as $questionId) {
+        if (!is_int($questionId)) {
+            fail('Sent-question state contains an invalid question ID.');
+        }
+        $seenIds[] = $questionId;
+    }
+
+    if ($seenIds === []) {
+        $isFirstRun = true;
+    }
+}
+
+$firecrawlApiKey = getEnvironmentValue('FIRECRAWL_API_KEY');
+if ($firecrawlApiKey === null || $firecrawlApiKey === '') {
+    $firecrawlApiKey = getEnvironmentValue('FIRECRAWLER_API_KEY');
+}
+if ($firecrawlApiKey === null || $firecrawlApiKey === '') {
+    fail('Set FIRECRAWL_API_KEY in the process environment or /app/.env first.');
+}
+
+$searchQuery = 'site:stackoverflow.com/questions (websocket OR realtime OR pusher OR ably)';
+try {
+    $searchPayload = json_encode([
+        'query' => $searchQuery,
+        'sources' => [['type' => 'web']],
+        'limit' => 10,
+        'tbs' => 'qdr:w',
+    ], JSON_THROW_ON_ERROR);
+} catch (JsonException $exception) {
+    fail('Unable to encode the Firecrawl search request: ' . $exception->getMessage());
+}
+
+$curl = curl_init('https://api.firecrawl.dev/v2/search');
+if ($curl === false) {
+    fail('Unable to initialize the Firecrawl search request.');
+}
+
+curl_setopt_array($curl, [
+    CURLOPT_POST => true,
+    CURLOPT_POSTFIELDS => $searchPayload,
+    CURLOPT_HTTPHEADER => [
+        'Authorization: Bearer ' . $firecrawlApiKey,
+        'Content-Type: application/json',
+    ],
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_CONNECTTIMEOUT => 10,
+    CURLOPT_TIMEOUT => 60,
+]);
+
+$searchResponse = curl_exec($curl);
+$curlError = curl_error($curl);
+$searchStatusCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+
+if ($searchResponse === false) {
+    fail('Firecrawl search request failed: ' . $curlError);
+}
+
+if ($searchStatusCode < 200 || $searchStatusCode >= 300) {
+    fail("Firecrawl returned HTTP status {$searchStatusCode}: {$searchResponse}");
+}
+
+try {
+    $searchData = json_decode($searchResponse, true, 512, JSON_THROW_ON_ERROR);
+} catch (JsonException $exception) {
+    fail('Firecrawl returned invalid JSON: ' . $exception->getMessage());
+}
+
+if (($searchData['success'] ?? false) !== true || !isset($searchData['data']['web']) || !is_array($searchData['data']['web'])) {
+    $searchError = $searchData['error'] ?? 'The response did not contain web search results.';
+    fail('Unexpected Firecrawl response: ' . $searchError);
 }
 
 $questionsById = [];
-foreach ($tags as $tag) {
-    $apiUrl = 'https://api.stackexchange.com/2.3/questions?' . http_build_query([
-        'order' => 'desc',
-        'sort' => 'creation',
-        'tagged' => $tag,
-        'site' => 'stackoverflow',
-        'pagesize' => 100,
-    ], '', '&', PHP_QUERY_RFC3986);
-
-    $curl = curl_init($apiUrl);
-    if ($curl === false) {
-        fail('Unable to initialize the Stack Exchange API request.');
+foreach ($searchData['data']['web'] as $result) {
+    if (
+        !isset($result['title'], $result['url'])
+        || !is_string($result['title'])
+        || !is_string($result['url'])
+    ) {
+        fail('Firecrawl returned a search result with an unexpected format.');
     }
 
-    curl_setopt_array($curl, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_ENCODING => '',
-        CURLOPT_USERAGENT => 'DiscordSOTrackerBot/1.0',
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_TIMEOUT => 30,
-    ]);
-
-    $apiResponse = curl_exec($curl);
-    $curlError = curl_error($curl);
-    $apiStatusCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
-
-    if ($apiResponse === false) {
-        fail("Stack Exchange API request for {$tag} failed: {$curlError}");
+    $urlParts = parse_url($result['url']);
+    if (
+        $urlParts === false
+        || !in_array(strtolower($urlParts['host'] ?? ''), ['stackoverflow.com', 'www.stackoverflow.com'], true)
+        || !preg_match('~^/questions/(\d+)(?:/|$)~', $urlParts['path'] ?? '', $matches)
+    ) {
+        continue;
     }
 
-    if ($apiStatusCode < 200 || $apiStatusCode >= 300) {
-        fail("Stack Exchange API returned HTTP status {$apiStatusCode} for {$tag}: {$apiResponse}");
+    $questionId = (int) $matches[1];
+    if ($questionId <= 0) {
+        continue;
     }
 
-    try {
-        $apiData = json_decode($apiResponse, true, 512, JSON_THROW_ON_ERROR);
-    } catch (JsonException $exception) {
-        fail("Stack Exchange API returned invalid JSON for {$tag}: " . $exception->getMessage());
-    }
-
-    if (!isset($apiData['items']) || !is_array($apiData['items'])) {
-        $apiError = $apiData['error_message'] ?? 'The API response did not contain an items list.';
-        fail("Unexpected Stack Exchange API response for {$tag}: {$apiError}");
-    }
-
-    foreach ($apiData['items'] as $question) {
-        if (
-            !isset($question['question_id'], $question['title'], $question['link'], $question['tags'], $question['creation_date'])
-            || !is_int($question['question_id'])
-            || !is_string($question['title'])
-            || !is_string($question['link'])
-            || !is_array($question['tags'])
-            || !is_int($question['creation_date'])
-        ) {
-            fail("Stack Exchange API returned a question with an unexpected format for {$tag}.");
-        }
-
-        $questionsById[$question['question_id']] = $question;
-    }
+    $questionsById[$questionId] = [
+        'question_id' => $questionId,
+        'description' => is_string($result['description'] ?? null) ? $result['description'] : '',
+    ];
 }
 
 if ($questionsById === []) {
-    fwrite(STDOUT, "No Stack Overflow questions matched the selected tags." . PHP_EOL);
+    fwrite(STDOUT, "Firecrawl found no Stack Overflow question pages for the selected topics." . PHP_EOL);
+    exit(0);
+}
+
+$questionIds = array_keys($questionsById);
+$detailsUrl = 'https://api.stackexchange.com/2.3/questions/' . implode(';', $questionIds) . '?' . http_build_query([
+    'site' => 'stackoverflow',
+], '', '&', PHP_QUERY_RFC3986);
+$curl = curl_init($detailsUrl);
+if ($curl === false) {
+    fail('Unable to initialize the Stack Overflow question details request.');
+}
+
+curl_setopt_array($curl, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_ENCODING => '',
+    CURLOPT_USERAGENT => 'DiscordSOTrackerBot/1.0',
+    CURLOPT_CONNECTTIMEOUT => 10,
+    CURLOPT_TIMEOUT => 30,
+]);
+
+$detailsResponse = curl_exec($curl);
+$curlError = curl_error($curl);
+$detailsStatusCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+
+if ($detailsResponse === false) {
+    fail('Stack Overflow question details request failed: ' . $curlError);
+}
+
+if ($detailsStatusCode < 200 || $detailsStatusCode >= 300) {
+    fail("Stack Overflow API returned HTTP status {$detailsStatusCode}: {$detailsResponse}");
+}
+
+try {
+    $detailsData = json_decode($detailsResponse, true, 512, JSON_THROW_ON_ERROR);
+} catch (JsonException $exception) {
+    fail('Stack Overflow API returned invalid JSON: ' . $exception->getMessage());
+}
+
+if (!isset($detailsData['items']) || !is_array($detailsData['items'])) {
+    $detailsError = $detailsData['error_message'] ?? 'The response did not contain question details.';
+    fail('Unexpected Stack Overflow API response: ' . $detailsError);
+}
+
+$recentQuestionsById = [];
+$newerThan = time() - (7 * 24 * 60 * 60);
+foreach ($detailsData['items'] as $question) {
+    if (
+        !isset($question['question_id'], $question['title'], $question['link'], $question['tags'], $question['creation_date'])
+        || !is_int($question['question_id'])
+        || !is_string($question['title'])
+        || !is_string($question['link'])
+        || !is_array($question['tags'])
+        || !is_int($question['creation_date'])
+    ) {
+        fail('Stack Overflow API returned question details with an unexpected format.');
+    }
+
+    if ($question['creation_date'] < $newerThan || !isset($questionsById[$question['question_id']])) {
+        continue;
+    }
+
+    $searchDescription = $questionsById[$question['question_id']]['description'];
+    $searchText = strtolower($question['title'] . ' ' . $searchDescription . ' ' . implode(' ', $question['tags']));
+    $matchedTopics = array_values(array_filter(
+        $tags,
+        static fn (string $tag): bool => strpos($searchText, $tag) !== false
+    ));
+
+    $recentQuestionsById[$question['question_id']] = [
+        'question_id' => $question['question_id'],
+        'title' => $question['title'],
+        'link' => $question['link'],
+        'tags' => $matchedTopics !== [] ? $matchedTopics : ['Stack Overflow topic search'],
+        'creation_date' => $question['creation_date'],
+    ];
+}
+
+$questionsById = $recentQuestionsById;
+if ($questionsById === []) {
+    fwrite(STDOUT, "No Stack Overflow questions from the past week matched the search." . PHP_EOL);
     exit(0);
 }
 
 $questions = array_values($questionsById);
-usort($questions, static function (array $first, array $second): int {
-    return compareQuestionOrder($second, $first);
-});
 $baselineSeenIds = $seenIds;
+$seenLookup = array_fill_keys($seenIds, true);
 $newQuestions = [];
 
 if ($isFirstRun) {
-    $watermark = questionWatermark($questions[0]);
     $baselineSeenIds = array_column($questions, 'question_id');
-    $newQuestions = array_reverse(array_slice($questions, 0, 10));
+    $newQuestions = array_slice($questions, 0, 10);
 } else {
-    if ($isLegacyState) {
-        $legacySeenLookup = array_fill_keys($seenIds, true);
-        $latestLegacyQuestion = null;
-
-        foreach ($questions as $question) {
-            if (
-                isset($legacySeenLookup[$question['question_id']])
-                && ($latestLegacyQuestion === null
-                    || compareQuestionOrder($question, $latestLegacyQuestion) > 0)
-            ) {
-                $latestLegacyQuestion = $question;
-            }
-        }
-
-        if ($latestLegacyQuestion !== null) {
-            $watermark = questionWatermark($latestLegacyQuestion);
-        } else {
-            $watermark = ['question_id' => max($seenIds)];
-        }
-
-        foreach ($questions as $question) {
-            if (!isQuestionAfterWatermark($question, $watermark)) {
-                $baselineSeenIds[] = $question['question_id'];
-            }
-        }
-        $baselineSeenIds = array_slice(array_values(array_unique($baselineSeenIds)), -500);
-    }
-
-    $seenLookup = array_fill_keys($baselineSeenIds, true);
-    foreach (array_reverse($questions) as $question) {
-        if (
-            isQuestionAfterWatermark($question, $watermark)
-            && !isset($seenLookup[$question['question_id']])
-        ) {
+    foreach ($questions as $question) {
+        if (!isset($seenLookup[$question['question_id']])) {
             $newQuestions[] = $question;
             $seenLookup[$question['question_id']] = true;
         }
@@ -339,8 +366,8 @@ if ($isFirstRun) {
 }
 
 if ($newQuestions === []) {
-    if ($isLegacyState && !$dryRun) {
-        saveQuestionState($seenFile, $baselineSeenIds, $watermark);
+    if (!$dryRun) {
+        saveQuestionState($seenFile, $baselineSeenIds);
     }
     fwrite(STDOUT, "No new questions since last check." . PHP_EOL);
     exit(0);
@@ -352,7 +379,7 @@ if ($dryRun) {
         $title = html_entity_decode($question['title'], ENT_QUOTES | ENT_HTML5, 'UTF-8');
         fwrite(STDOUT, '- ' . $title . PHP_EOL);
         fwrite(STDOUT, '  ' . $question['link'] . PHP_EOL);
-        fwrite(STDOUT, '  Tags: ' . implode(', ', $question['tags']) . PHP_EOL);
+        fwrite(STDOUT, '  Matched topics: ' . implode(', ', $question['tags']) . PHP_EOL);
     }
     exit(0);
 }
@@ -371,24 +398,22 @@ foreach ($batches as $batchIndex => $batch) {
             'color' => 16027660,
             'fields' => [
                 [
-                    'name' => 'Tags',
+                    'name' => 'Matched topics',
                     'value' => implode(', ', $question['tags']),
                     'inline' => true,
                 ],
             ],
-            'timestamp' => gmdate('c', $question['creation_date']),
         ];
         $batchIds[] = $question['question_id'];
     }
 
     postToDiscord($webhookUrl, [
-        'content' => '**New Stack Overflow questions:**',
+        'content' => '**New Stack Overflow questions (via Firecrawl):**',
         'embeds' => $embeds,
     ]);
 
     $seenIds = array_slice(array_values(array_unique(array_merge($baselineSeenIds, $batchIds))), -500);
-    $watermark = questionWatermark($batch[count($batch) - 1]);
-    saveQuestionState($seenFile, $seenIds, $watermark);
+    saveQuestionState($seenFile, $seenIds);
     $baselineSeenIds = $seenIds;
 
     $batchNumber = $batchIndex + 1;
