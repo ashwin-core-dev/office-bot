@@ -4,6 +4,10 @@
   "crons": [
     {
       "schedule": "*/30 * * * *",
+      "command": "/usr/bin/php /app/hello.php --hello"
+    },
+    {
+      "schedule": "*/10 * * * *",
       "command": "/usr/bin/php /app/hello.php"
     }
   ]

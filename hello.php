@@ -47,6 +47,26 @@ function getEnvironmentValue(string $name): ?string
     return null;
 }
 
+function getDiscordWebhookUrl(): string
+{
+    $webhookUrl = getEnvironmentValue('DISCORD_WEBHOOK_URL');
+    if ($webhookUrl === null || $webhookUrl === '') {
+        fail('Set DISCORD_WEBHOOK_URL in the process environment or /app/.env first.');
+    }
+
+    $urlParts = parse_url($webhookUrl);
+    if (
+        $urlParts === false
+        || ($urlParts['scheme'] ?? '') !== 'https'
+        || ($urlParts['host'] ?? '') !== 'discord.com'
+        || !preg_match('~^/api/webhooks/\d+/[^/]+$~', $urlParts['path'] ?? '')
+    ) {
+        fail('DISCORD_WEBHOOK_URL must be a valid Discord webhook URL.');
+    }
+
+    return $webhookUrl;
+}
+
 function postToDiscord(string $webhookUrl, array $payload): void
 {
     try {
@@ -100,6 +120,17 @@ if (!function_exists('curl_init')) {
 }
 
 $dryRun = in_array('--dry-run', $argv, true);
+if (in_array('--hello', $argv, true)) {
+    if ($dryRun) {
+        fwrite(STDOUT, "Dry run: would send the Hello! message; nothing was sent." . PHP_EOL);
+        exit(0);
+    }
+
+    postToDiscord(getDiscordWebhookUrl(), ['content' => 'Hello!']);
+    fwrite(STDOUT, "Hello message sent successfully." . PHP_EOL);
+    exit(0);
+}
+
 $tags = ['websocket', 'realtime', 'pusher', 'ably'];
 $seenFile = __DIR__ . '/seen_questions.json';
 $isFirstRun = !is_file($seenFile);
@@ -237,20 +268,7 @@ if ($dryRun) {
     exit(0);
 }
 
-$webhookUrl = getEnvironmentValue('DISCORD_WEBHOOK_URL');
-if ($webhookUrl === null || $webhookUrl === '') {
-    fail('Set DISCORD_WEBHOOK_URL in the process environment or /app/.env first.');
-}
-
-$urlParts = parse_url($webhookUrl);
-if (
-    $urlParts === false
-    || ($urlParts['scheme'] ?? '') !== 'https'
-    || ($urlParts['host'] ?? '') !== 'discord.com'
-    || !preg_match('~^/api/webhooks/\d+/[^/]+$~', $urlParts['path'] ?? '')
-) {
-    fail('DISCORD_WEBHOOK_URL must be a valid Discord webhook URL.');
-}
+$webhookUrl = getDiscordWebhookUrl();
 
 $batches = array_chunk($newQuestions, 10);
 foreach ($batches as $batchIndex => $batch) {
