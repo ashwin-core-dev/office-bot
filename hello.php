@@ -144,22 +144,26 @@ function saveQuestionState(string $path, array $seenIds, array $watermark): void
     }
 }
 
+function getQuestionExcerpt(string $body): string
+{
+    $plainText = html_entity_decode(strip_tags($body), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $plainText = preg_replace('/\s+/', ' ', $plainText);
+    if ($plainText === null) {
+        fail('Unable to format the question description.');
+    }
+
+    if (preg_match('/^.{0,250}/us', $plainText, $matches) !== 1) {
+        fail('Unable to create the question description excerpt.');
+    }
+
+    return trim($matches[0]);
+}
+
 if (!function_exists('curl_init')) {
     fail("PHP's cURL extension is required.");
 }
 
 $dryRun = in_array('--dry-run', $argv, true);
-if (in_array('--hello', $argv, true)) {
-    if ($dryRun) {
-        fwrite(STDOUT, "Dry run: would send the Hello! message; nothing was sent." . PHP_EOL);
-        exit(0);
-    }
-
-    postToDiscord(getDiscordWebhookUrl(), ['content' => 'Hello!']);
-    fwrite(STDOUT, "Hello message sent successfully." . PHP_EOL);
-    exit(0);
-}
-
 $tags = ['websocket', 'realtime', 'pusher', 'ably'];
 $seenFile = __DIR__ . '/seen_questions.json';
 $isFirstRun = !is_file($seenFile);
@@ -227,6 +231,7 @@ foreach ($tags as $tag) {
         'tagged' => $tag,
         'site' => 'stackoverflow',
         'pagesize' => 100,
+        'filter' => 'withbody',
     ], '', '&', PHP_QUERY_RFC3986);
 
     $curl = curl_init($apiUrl);
@@ -268,11 +273,15 @@ foreach ($tags as $tag) {
     foreach ($apiData['items'] as $question) {
         if (
             !isset($question['question_id'], $question['title'], $question['link'], $question['tags'], $question['creation_date'])
+            || !isset($question['body'], $question['score'], $question['answer_count'])
             || !is_int($question['question_id'])
             || !is_string($question['title'])
             || !is_string($question['link'])
             || !is_array($question['tags'])
             || !is_int($question['creation_date'])
+            || !is_string($question['body'])
+            || !is_int($question['score'])
+            || !is_int($question['answer_count'])
         ) {
             fail("Stack Exchange API returned a question with an unexpected format for {$tag}.");
         }
@@ -282,7 +291,7 @@ foreach ($tags as $tag) {
 }
 
 if ($questionsById === []) {
-    fwrite(STDOUT, "No Stack Overflow questions matched the selected tags." . PHP_EOL);
+    fwrite(STDOUT, 'Found no Stack Overflow posts related to ' . implode(', ', $tags) . '.' . PHP_EOL);
     exit(0);
 }
 
@@ -342,17 +351,18 @@ if ($newQuestions === []) {
     if ($isLegacyState && !$dryRun) {
         saveQuestionState($seenFile, $baselineSeenIds, $watermark);
     }
-    fwrite(STDOUT, "No new questions since last check." . PHP_EOL);
+    fwrite(STDOUT, 'Found no new posts related to ' . implode(', ', $tags) . '.' . PHP_EOL);
     exit(0);
 }
 
 if ($dryRun) {
-    fwrite(STDOUT, 'Dry run: found ' . count($newQuestions) . " question(s); nothing was sent or saved." . PHP_EOL);
+    fwrite(STDOUT, 'Dry run: found ' . count($newQuestions) . ' new posts related to ' . implode(', ', $tags) . '; nothing was sent or saved.' . PHP_EOL);
     foreach ($newQuestions as $question) {
         $title = html_entity_decode($question['title'], ENT_QUOTES | ENT_HTML5, 'UTF-8');
         fwrite(STDOUT, '- ' . $title . PHP_EOL);
         fwrite(STDOUT, '  ' . $question['link'] . PHP_EOL);
-        fwrite(STDOUT, '  Tags: ' . implode(', ', $question['tags']) . PHP_EOL);
+        fwrite(STDOUT, '  Topics: ' . implode(', ', $question['tags']) . PHP_EOL);
+        fwrite(STDOUT, '  Description: ' . getQuestionExcerpt($question['body']) . PHP_EOL);
     }
     exit(0);
 }
@@ -363,16 +373,27 @@ $batches = array_chunk($newQuestions, 10);
 foreach ($batches as $batchIndex => $batch) {
     $embeds = [];
     $batchIds = [];
+    $batchTopics = [];
 
     foreach ($batch as $question) {
+        foreach ($question['tags'] as $tag) {
+            $batchTopics[$tag] = true;
+        }
+
         $embeds[] = [
             'title' => html_entity_decode($question['title'], ENT_QUOTES | ENT_HTML5, 'UTF-8'),
             'url' => $question['link'],
             'color' => 16027660,
+            'description' => getQuestionExcerpt($question['body']),
             'fields' => [
                 [
-                    'name' => 'Tags',
+                    'name' => 'Topics',
                     'value' => implode(', ', $question['tags']),
+                    'inline' => true,
+                ],
+                [
+                    'name' => 'Score / answers',
+                    'value' => $question['score'] . ' / ' . $question['answer_count'],
                     'inline' => true,
                 ],
             ],
@@ -382,7 +403,7 @@ foreach ($batches as $batchIndex => $batch) {
     }
 
     postToDiscord($webhookUrl, [
-        'content' => '**New Stack Overflow questions:**',
+        'content' => 'Found ' . count($batch) . ' new posts related to ' . implode(', ', array_keys($batchTopics)) . ':',
         'embeds' => $embeds,
     ]);
 
