@@ -1,6 +1,6 @@
 # Stack Overflow Discord Tracker
 
-Uses the public Stack Exchange API to find new Stack Overflow questions tagged `websocket`, `realtime`, `pusher`, or `ably` and posts them to Discord every 10 minutes. Posts include the question description, matching topics, score, and answer count. This avoids Firecrawl usage; Stack Exchange API quotas still apply.
+Uses one Stack Exchange API request per run to find new Stack Overflow questions tagged `websocket`, `realtime`, `pusher`, or `ably`, then posts them to Discord every 10 minutes. Posts include the question description, matching topics, score, and answer count. This avoids Firecrawl usage; Stack Exchange API quotas still apply.
 
 ## PieApp deployment
 
@@ -9,7 +9,7 @@ Uses the public Stack Exchange API to find new Stack Overflow questions tagged `
 3. Add `DISCORD_WEBHOOK_URL` and `CONNECTION_STRING` in the PieApp Environment settings. Use a MySQL URI in this format: `mysql://username:password@host:3306/database`. PieDB credentials containing reserved URI characters must be percent-encoded. PieApp stores these settings in `/app/.env`; the cron script reads that file if a variable is not available in the process environment. Never commit credentials to this repository.
 4. Deploy. The question tracker runs `/app/hello.php` every 10 minutes.
 
-The tracker creates its MySQL state tables (`discord_tracker_state` and `discord_seen_questions`) automatically. Sent-question IDs and the latest-question checkpoint are stored there, so they persist across redeployments. PHP must have the `pdo_mysql` and `curl` extensions enabled. The MySQL connection uses TLS and verifies the server certificate with the bundled `pie-host-ca.pem`; set `MYSQL_SSL_CA` to a readable PEM CA bundle path only to override it. If a local `seen_questions.json` exists and the MySQL tables are empty, its state is imported on the next non-dry run.
+The tracker creates its MySQL tables (`discord_tracker_state`, `discord_seen_questions`, and `discord_api_cooldown`) automatically. Sent-question IDs and the latest-question checkpoint persist across redeployments. API retry delays are also stored so scheduled runs honor Stack Exchange throttling instead of retrying early. PHP must have the `pdo_mysql` and `curl` extensions enabled. The MySQL connection uses TLS and verifies the server certificate with the bundled `pie-host-ca.pem`; set `MYSQL_SSL_CA` to a readable PEM CA bundle path only to override it. If a local `seen_questions.json` exists and the MySQL tables are empty, its state is imported on the next non-dry run.
 
 ## Local testing
 

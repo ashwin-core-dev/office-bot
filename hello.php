@@ -226,9 +226,68 @@ function initializeQuestionStateTables(PDO $database): void
                 question_id BIGINT UNSIGNED NOT NULL PRIMARY KEY
             ) ENGINE=InnoDB'
         );
+        $database->exec(
+            'CREATE TABLE IF NOT EXISTS discord_api_cooldown (
+                id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+                retry_at BIGINT UNSIGNED NOT NULL
+            ) ENGINE=InnoDB'
+        );
     } catch (PDOException $exception) {
         fail('Unable to initialize MySQL question state tables: ' . $exception->getMessage());
     }
+}
+
+function getApiCooldownUntil(PDO $database): ?int
+{
+    try {
+        $retryAt = $database->query(
+            'SELECT retry_at FROM discord_api_cooldown WHERE id = 1'
+        )->fetchColumn();
+        if ($retryAt === false) {
+            return null;
+        }
+
+        $retryAt = (int) $retryAt;
+        if ($retryAt <= time()) {
+            $database->exec('DELETE FROM discord_api_cooldown WHERE id = 1');
+            return null;
+        }
+
+        return $retryAt;
+    } catch (PDOException $exception) {
+        fail('Unable to read the Stack Exchange API cooldown from MySQL: ' . $exception->getMessage());
+    }
+}
+
+function saveApiCooldown(PDO $database, int $delaySeconds): void
+{
+    try {
+        $saveCooldown = $database->prepare(
+            'INSERT INTO discord_api_cooldown (id, retry_at)
+             VALUES (1, ?)
+             ON DUPLICATE KEY UPDATE retry_at = VALUES(retry_at)'
+        );
+        $saveCooldown->execute([time() + $delaySeconds]);
+    } catch (PDOException $exception) {
+        fail('Unable to save the Stack Exchange API cooldown to MySQL: ' . $exception->getMessage());
+    }
+}
+
+function getApiRetryDelay(array $apiData): ?int
+{
+    if (isset($apiData['backoff']) && is_int($apiData['backoff']) && $apiData['backoff'] > 0) {
+        return $apiData['backoff'];
+    }
+
+    $errorMessage = $apiData['error_message'] ?? null;
+    if (
+        is_string($errorMessage)
+        && preg_match('/more requests available in\s+(\d+)\s+seconds/i', $errorMessage, $matches) === 1
+    ) {
+        return (int) $matches[1];
+    }
+
+    return null;
 }
 
 function loadQuestionState(PDO $database): ?array
@@ -317,6 +376,12 @@ $tags = ['websocket', 'realtime', 'pusher', 'ably'];
 $seenFile = __DIR__ . '/seen_questions.json';
 $database = getDatabaseConnection();
 initializeQuestionStateTables($database);
+$apiCooldownUntil = getApiCooldownUntil($database);
+if ($apiCooldownUntil !== null) {
+    fwrite(STDOUT, 'Stack Exchange API is throttled; skipping this run until ' . gmdate('c', $apiCooldownUntil) . '.' . PHP_EOL);
+    exit(0);
+}
+
 $storedState = loadQuestionState($database);
 $isFirstRun = $storedState === null && !is_file($seenFile);
 $isLegacyState = false;
@@ -381,71 +446,89 @@ if ($storedState !== null) {
     }
 }
 
-$questionsById = [];
-foreach ($tags as $tag) {
-    $apiUrl = 'https://api.stackexchange.com/2.3/questions?' . http_build_query([
-        'order' => 'desc',
-        'sort' => 'creation',
-        'tagged' => $tag,
-        'site' => 'stackoverflow',
-        'pagesize' => 100,
-        'filter' => 'withbody',
-    ], '', '&', PHP_QUERY_RFC3986);
+$apiUrl = 'https://api.stackexchange.com/2.3/search/advanced?' . http_build_query([
+    'order' => 'desc',
+    'sort' => 'creation',
+    'tagged' => implode(';', $tags),
+    'site' => 'stackoverflow',
+    'pagesize' => 100,
+    'filter' => 'withbody',
+], '', '&', PHP_QUERY_RFC3986);
 
-    $curl = curl_init($apiUrl);
-    if ($curl === false) {
-        fail('Unable to initialize the Stack Exchange API request.');
-    }
+$curl = curl_init($apiUrl);
+if ($curl === false) {
+    fail('Unable to initialize the Stack Exchange API request.');
+}
 
-    curl_setopt_array($curl, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_ENCODING => '',
-        CURLOPT_USERAGENT => 'DiscordSOTrackerBot/1.0',
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_TIMEOUT => 30,
-    ]);
+curl_setopt_array($curl, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_ENCODING => '',
+    CURLOPT_USERAGENT => 'DiscordSOTrackerBot/1.0',
+    CURLOPT_CONNECTTIMEOUT => 10,
+    CURLOPT_TIMEOUT => 30,
+]);
 
-    $apiResponse = curl_exec($curl);
-    $curlError = curl_error($curl);
-    $apiStatusCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+$apiResponse = curl_exec($curl);
+$curlError = curl_error($curl);
+$apiStatusCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
 
-    if ($apiResponse === false) {
-        fail("Stack Exchange API request for {$tag} failed: {$curlError}");
-    }
+if ($apiResponse === false) {
+    fail("Stack Exchange API request failed: {$curlError}");
+}
 
-    if ($apiStatusCode < 200 || $apiStatusCode >= 300) {
-        fail("Stack Exchange API returned HTTP status {$apiStatusCode} for {$tag}: {$apiResponse}");
-    }
+try {
+    $apiData = json_decode($apiResponse, true, 512, JSON_THROW_ON_ERROR);
+} catch (JsonException $exception) {
+    fail('Stack Exchange API returned invalid JSON: ' . $exception->getMessage());
+}
 
-    try {
-        $apiData = json_decode($apiResponse, true, 512, JSON_THROW_ON_ERROR);
-    } catch (JsonException $exception) {
-        fail("Stack Exchange API returned invalid JSON for {$tag}: " . $exception->getMessage());
-    }
+if (!is_array($apiData)) {
+    fail('Stack Exchange API response must be a JSON object.');
+}
 
-    if (!isset($apiData['items']) || !is_array($apiData['items'])) {
-        $apiError = $apiData['error_message'] ?? 'The API response did not contain an items list.';
-        fail("Unexpected Stack Exchange API response for {$tag}: {$apiError}");
-    }
-
-    foreach ($apiData['items'] as $question) {
-        if (
-            !isset($question['question_id'], $question['title'], $question['link'], $question['tags'], $question['creation_date'])
-            || !isset($question['body'], $question['score'], $question['answer_count'])
-            || !is_int($question['question_id'])
-            || !is_string($question['title'])
-            || !is_string($question['link'])
-            || !is_array($question['tags'])
-            || !is_int($question['creation_date'])
-            || !is_string($question['body'])
-            || !is_int($question['score'])
-            || !is_int($question['answer_count'])
-        ) {
-            fail("Stack Exchange API returned a question with an unexpected format for {$tag}.");
+if ($apiStatusCode < 200 || $apiStatusCode >= 300) {
+    if (($apiData['error_name'] ?? null) === 'throttle_violation') {
+        $retryDelay = getApiRetryDelay($apiData);
+        if ($retryDelay === null) {
+            fail('Stack Exchange API throttled this IP but did not provide a retry delay.');
         }
 
-        $questionsById[$question['question_id']] = $question;
+        saveApiCooldown($database, $retryDelay);
+        fwrite(STDOUT, "Stack Exchange API throttled this IP; pausing requests for {$retryDelay} seconds." . PHP_EOL);
+        exit(0);
     }
+
+    fail("Stack Exchange API returned HTTP status {$apiStatusCode}: {$apiResponse}");
+}
+
+$apiBackoff = getApiRetryDelay($apiData);
+if ($apiBackoff !== null) {
+    saveApiCooldown($database, $apiBackoff);
+}
+
+if (!isset($apiData['items']) || !is_array($apiData['items'])) {
+    $apiError = $apiData['error_message'] ?? 'The API response did not contain an items list.';
+    fail("Unexpected Stack Exchange API response: {$apiError}");
+}
+
+$questionsById = [];
+foreach ($apiData['items'] as $question) {
+    if (
+        !isset($question['question_id'], $question['title'], $question['link'], $question['tags'], $question['creation_date'])
+        || !isset($question['body'], $question['score'], $question['answer_count'])
+        || !is_int($question['question_id'])
+        || !is_string($question['title'])
+        || !is_string($question['link'])
+        || !is_array($question['tags'])
+        || !is_int($question['creation_date'])
+        || !is_string($question['body'])
+        || !is_int($question['score'])
+        || !is_int($question['answer_count'])
+    ) {
+        fail('Stack Exchange API returned a question with an unexpected format.');
+    }
+
+    $questionsById[$question['question_id']] = $question;
 }
 
 if ($questionsById === []) {
