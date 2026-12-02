@@ -128,6 +128,41 @@ function isQuestionAfterWatermark(array $question, array $watermark): bool
     return $question['question_id'] > $watermark['question_id'];
 }
 
+function getMySqlSslOptions(): array
+{
+    $caFile = getEnvironmentValue('MYSQL_SSL_CA');
+    if ($caFile === null || $caFile === '') {
+        foreach ([
+            '/etc/ssl/certs/ca-certificates.crt',
+            '/etc/ssl/cert.pem',
+            '/etc/pki/tls/certs/ca-bundle.crt',
+            '/etc/ssl/ca-bundle.pem',
+        ] as $candidate) {
+            if (is_file($candidate) && is_readable($candidate)) {
+                $caFile = $candidate;
+                break;
+            }
+        }
+    }
+
+    if ($caFile === null || !is_file($caFile) || !is_readable($caFile)) {
+        fail('Set MYSQL_SSL_CA to a readable PEM CA bundle to securely connect to MySQL with TLS.');
+    }
+
+    if (class_exists(\Pdo\Mysql::class)) {
+        $sslCaAttribute = \Pdo\Mysql::ATTR_SSL_CA;
+        $sslVerifyAttribute = \Pdo\Mysql::ATTR_SSL_VERIFY_SERVER_CERT;
+    } else {
+        $sslCaAttribute = PDO::MYSQL_ATTR_SSL_CA;
+        $sslVerifyAttribute = PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT;
+    }
+
+    return [
+        $sslCaAttribute => $caFile,
+        $sslVerifyAttribute => true,
+    ];
+}
+
 function getDatabaseConnection(): PDO
 {
     $connectionString = getEnvironmentValue('CONNECTION_STRING');
@@ -168,7 +203,7 @@ function getDatabaseConnection(): PDO
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
                 PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
                 PDO::ATTR_EMULATE_PREPARES => false,
-            ]
+            ] + getMySqlSslOptions()
         );
     } catch (PDOException $exception) {
         fail('Unable to connect to the MySQL database: ' . $exception->getMessage());
