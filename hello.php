@@ -133,6 +133,7 @@ function getMySqlSslOptions(): array
     $caFile = getEnvironmentValue('MYSQL_SSL_CA');
     if ($caFile === null || $caFile === '') {
         foreach ([
+            __DIR__ . '/pie-host-ca.pem',
             '/etc/ssl/certs/ca-certificates.crt',
             '/etc/ssl/cert.pem',
             '/etc/pki/tls/certs/ca-bundle.crt',
