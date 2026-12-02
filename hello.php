@@ -128,19 +128,132 @@ function isQuestionAfterWatermark(array $question, array $watermark): bool
     return $question['question_id'] > $watermark['question_id'];
 }
 
-function saveQuestionState(string $path, array $seenIds, array $watermark): void
+function getDatabaseConnection(): PDO
 {
-    try {
-        $contents = json_encode([
-            'seen_ids' => array_values(array_unique($seenIds)),
-            'watermark' => $watermark,
-        ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
-    } catch (JsonException $exception) {
-        fail('Unable to encode the sent-question state: ' . $exception->getMessage());
+    $connectionString = getEnvironmentValue('CONNECTION_STRING');
+    if ($connectionString === null || $connectionString === '') {
+        fail('Set CONNECTION_STRING in the process environment or .env file first.');
     }
 
-    if (file_put_contents($path, $contents, LOCK_EX) === false) {
-        fail("Unable to save sent-question state to {$path}.");
+    $connection = parse_url($connectionString);
+    if (
+        $connection === false
+        || ($connection['scheme'] ?? '') !== 'mysql'
+        || empty($connection['host'])
+        || !isset($connection['user'], $connection['pass'])
+        || empty($connection['path'])
+    ) {
+        fail('CONNECTION_STRING must use mysql://username:password@host:port/database format.');
+    }
+
+    if (!in_array('mysql', PDO::getAvailableDrivers(), true)) {
+        fail("PHP's PDO MySQL driver (pdo_mysql) is required.");
+    }
+
+    $host = $connection['host'];
+    $port = $connection['port'] ?? 3306;
+    $database = rawurldecode(ltrim($connection['path'], '/'));
+    $username = rawurldecode($connection['user']);
+    $password = rawurldecode($connection['pass']);
+    if ($database === '' || $username === '' || $password === '') {
+        fail('CONNECTION_STRING must include a database, username, and password.');
+    }
+
+    try {
+        return new PDO(
+            "mysql:host={$host};port={$port};dbname={$database};charset=utf8mb4",
+            $username,
+            $password,
+            [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_EMULATE_PREPARES => false,
+            ]
+        );
+    } catch (PDOException $exception) {
+        fail('Unable to connect to the MySQL database: ' . $exception->getMessage());
+    }
+}
+
+function initializeQuestionStateTables(PDO $database): void
+{
+    try {
+        $database->exec(
+            'CREATE TABLE IF NOT EXISTS discord_tracker_state (
+                id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+                watermark_creation_date BIGINT NULL,
+                watermark_question_id BIGINT UNSIGNED NOT NULL
+            ) ENGINE=InnoDB'
+        );
+        $database->exec(
+            'CREATE TABLE IF NOT EXISTS discord_seen_questions (
+                question_id BIGINT UNSIGNED NOT NULL PRIMARY KEY
+            ) ENGINE=InnoDB'
+        );
+    } catch (PDOException $exception) {
+        fail('Unable to initialize MySQL question state tables: ' . $exception->getMessage());
+    }
+}
+
+function loadQuestionState(PDO $database): ?array
+{
+    try {
+        $state = $database->query(
+            'SELECT watermark_creation_date, watermark_question_id
+             FROM discord_tracker_state
+             WHERE id = 1'
+        )->fetch();
+        if ($state === false) {
+            return null;
+        }
+
+        $seenIds = $database->query(
+            'SELECT question_id FROM discord_seen_questions'
+        )->fetchAll(PDO::FETCH_COLUMN);
+
+        $watermark = ['question_id' => (int) $state['watermark_question_id']];
+        if ($state['watermark_creation_date'] !== null) {
+            $watermark['creation_date'] = (int) $state['watermark_creation_date'];
+        }
+
+        return [
+            'seen_ids' => array_map('intval', $seenIds),
+            'watermark' => $watermark,
+        ];
+    } catch (PDOException $exception) {
+        fail('Unable to read question state from MySQL: ' . $exception->getMessage());
+    }
+}
+
+function saveQuestionState(PDO $database, array $seenIds, array $watermark): void
+{
+    try {
+        $database->beginTransaction();
+        $database->exec('DELETE FROM discord_seen_questions');
+        $insertQuestion = $database->prepare(
+            'INSERT INTO discord_seen_questions (question_id) VALUES (?)'
+        );
+        foreach (array_values(array_unique($seenIds)) as $questionId) {
+            $insertQuestion->execute([$questionId]);
+        }
+
+        $saveWatermark = $database->prepare(
+            'INSERT INTO discord_tracker_state (id, watermark_creation_date, watermark_question_id)
+             VALUES (1, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                watermark_creation_date = VALUES(watermark_creation_date),
+                watermark_question_id = VALUES(watermark_question_id)'
+        );
+        $saveWatermark->execute([
+            $watermark['creation_date'] ?? null,
+            $watermark['question_id'],
+        ]);
+        $database->commit();
+    } catch (PDOException $exception) {
+        if ($database->inTransaction()) {
+            $database->rollBack();
+        }
+        fail('Unable to save question state to MySQL: ' . $exception->getMessage());
     }
 }
 
@@ -166,12 +279,20 @@ if (!function_exists('curl_init')) {
 $dryRun = in_array('--dry-run', $argv, true);
 $tags = ['websocket', 'realtime', 'pusher', 'ably'];
 $seenFile = __DIR__ . '/seen_questions.json';
-$isFirstRun = !is_file($seenFile);
+$database = getDatabaseConnection();
+initializeQuestionStateTables($database);
+$storedState = loadQuestionState($database);
+$isFirstRun = $storedState === null && !is_file($seenFile);
 $isLegacyState = false;
+$needsMigration = false;
 $seenIds = [];
 $watermark = null;
 
-if (!$isFirstRun) {
+if ($storedState !== null) {
+    $seenIds = $storedState['seen_ids'];
+    $watermark = $storedState['watermark'];
+} elseif (is_file($seenFile)) {
+    $needsMigration = true;
     $savedState = file_get_contents($seenFile);
     if ($savedState === false) {
         fail("Unable to read sent-question state from {$seenFile}.");
@@ -199,6 +320,7 @@ if (!$isFirstRun) {
         if ($seenIds === []) {
             $isFirstRun = true;
             $isLegacyState = false;
+            $needsMigration = false;
         }
     } else {
         if (!isset($decodedState['seen_ids'], $decodedState['watermark'])
@@ -348,8 +470,8 @@ if ($isFirstRun) {
 }
 
 if ($newQuestions === []) {
-    if ($isLegacyState && !$dryRun) {
-        saveQuestionState($seenFile, $baselineSeenIds, $watermark);
+    if ($needsMigration && !$dryRun) {
+        saveQuestionState($database, $baselineSeenIds, $watermark);
     }
     fwrite(STDOUT, 'Found no new posts related to ' . implode(', ', $tags) . '.' . PHP_EOL);
     exit(0);
@@ -410,7 +532,7 @@ foreach ($batches as $batchIndex => $batch) {
 
     $seenIds = array_slice(array_values(array_unique(array_merge($baselineSeenIds, $batchIds))), -500);
     $watermark = questionWatermark($batch[count($batch) - 1]);
-    saveQuestionState($seenFile, $seenIds, $watermark);
+    saveQuestionState($database, $seenIds, $watermark);
     $baselineSeenIds = $seenIds;
 
     $batchNumber = $batchIndex + 1;
