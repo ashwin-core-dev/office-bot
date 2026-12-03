@@ -3,7 +3,7 @@
   "subtype": "customphp",
   "crons": [
     {
-      "schedule": "0 * * * *",
+      "schedule": "*/5 * * * *",
       "command": "/usr/bin/php /app/hello.php"
     }
   ]
