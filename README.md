@@ -1,6 +1,6 @@
 # Stack Overflow Discord Tracker
 
-Uses one Stack Exchange API request per run to find new Stack Overflow questions tagged `websocket`, `realtime`, `pusher`, or `ably`, then posts them to Discord once per hour. Posts include the question description, matching topics, score, and answer count. This avoids Firecrawl usage; Stack Exchange API quotas still apply.
+Uses up to four Stack Exchange API requests per run, searching separately for Stack Overflow questions tagged `websocket`, `realtime`, `pusher`, or `ably`. Results are deduplicated and posted to Discord once per hour. Posts include the question description, matching topics, score, and answer count. This avoids Firecrawl usage; Stack Exchange API quotas still apply.
 
 ## PieApp deployment
 
